@@ -127,11 +127,11 @@ def divide_by_exptime(input_dataset):
 
 
 def split_image_by_polarization_state(input_dataset,
-                                      image_center_x=512,
-                                      image_center_y=512,
-                                      separation_diameter_arcsec=7.5, 
-                                      alignment_angle_WP1=0.0,
-                                      alignment_angle_WP2=45.0,
+                                      image_center_x=529,
+                                      image_center_y=505,
+                                      separation_diameter_arcsec=7.9, 
+                                      alignment_angle_WP1=0.2,
+                                      alignment_angle_WP2=44.6,
                                       image_size=None,
                                       padding=5):
     """

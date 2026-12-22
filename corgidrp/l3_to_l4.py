@@ -2004,7 +2004,7 @@ def subtract_stellar_polarization(input_dataset, system_mueller_matrix_cal, nd_m
 
 def combine_polarization_states(input_dataset,
                                 system_mueller_matrix_cal,
-                                ct_calibration,
+                                ct_calibration=None,
                                 svd_threshold=1e-5,
                                 use_wcs=True,
                                 rot_center='im_center',
@@ -2015,9 +2015,10 @@ def combine_polarization_states(input_dataset,
                                 kt_pas=None,
                                 kt_snr=20.,
                                 num_processes=None,
+                                skip_psf_subtraction=False,
                                 **klip_kwargs):
     """
-    Takes in a L3 polarimetric dataset, performs PSF subtraction on total intensity, calculates
+    Takes in a L3 polarimetric dataset, optionally performs PSF subtraction on total intensity, calculates
     and returns the on-sky Stokes datacube
     TODO: determine how to propagate DQ extension through matrix inversion
 
@@ -2034,7 +2035,7 @@ def combine_polarization_states(input_dataset,
             if measuring KLIP throughput or 1D core throughput. Defaults to None.
         measure_klip_thrupt (bool, optional): For PSF Subtraction. Whether to measure KLIP throughput via injection-recovery. Separations 
             and throughput levels for each separation and KL mode are saved in Dataset[0].hdu_list['KL_THRU']. 
-            Defaults to False.
+            Defaults to True.
         measure_1d_core_thrupt (bool, optional): For PSF Subtraction. Whether to measure the core throughput as a function of separation. 
             Separations and throughput levels for each separation are saved in Dataset[0].hdu_list['CT_THRU'].
             Defaults to True.
@@ -2047,74 +2048,78 @@ def combine_polarization_states(input_dataset,
             PSFs at each separation for KLIP throughput calibration. Defaults to [0.,90.,180.,270.].
         kt_snr (float, optional): For PSF Subtraction. SNR of fake signals to inject during KLIP throughput calibration. Defaults to 20.
         num_processes (int): For PSF Subtraction. number of processes for parallelizing the PSF subtraction
+        skip_psf_subtraction (bool, optional): Skip PSF subtraction and throughput calculations, and retain
+            Stokes I from the Mueller matrix inversion. Defaults to False.
         klip_kwargs: For PSF Subtraction. Additional keyword arguments to be passed to pyKLIP fm.klip_dataset, as defined `here <https://pyklip.readthedocs.io/en/latest/pyklip.html#pyklip.fm.klip_dataset>`. 
             'mode', e.g. ADI/RDI/ADI+RDI, is chosen autonomously if not specified. 'annuli' defaults to 1. 'annuli_spacing' 
             defaults to 'constant'. 'subsections' defaults to 1. 'movement' defaults to 1. 'numbasis' defaults to 1 if not specified.
 
     Returns:
         corgidrp.data.Dataset: Dataset consisting of a 4xnxm on-sky Stokes datacube, where the first dimension corresponds to IQUV
-            with I being the PSF-subtracted total intensity. 
+            with I being the PSF-subtracted total intensity unless skip_psf_subtraction is True.
     """
 
     dataset = input_dataset.copy()
-    # construct total intensity from all science and reference frames for PSF subtraction
-    total_intensity_frames = []
+    # check that the data is at the L3 level, and only polarimetric observations are inputted
     for frame in dataset:
-        # check that the data is at the L3 level, and only polarimetric observations are inputted
         if frame.ext_hdr['DATALVL'] != "L3":
             err_msg = "{0} needs to be L3 data, but it is {1} data instead".format(frame.filename, frame.ext_hdr['DATALVL'])
             raise ValueError(err_msg)
         if frame.ext_hdr['DPAMNAME'] not in ['POL0', 'POL45']:
             raise ValueError("{0} must be a polarimetric observation".format(frame.filename))
-        
-        # sum orthogonal polarization axis to obtain total intensity
-        total_intensity_data = frame.data[0] + frame.data[1]
-        # error propagation
-        total_intensity_err = np.sqrt(frame.err[:,0,:,:]**2 + frame.err[:,1,:,:]**2)
-        # dq propagation with bitwise or
-        total_intensity_dq = frame.dq[0] | frame.dq[1]
-        # construct image
-        total_intensity_img = data.Image(total_intensity_data,
-                                         pri_hdr=frame.pri_hdr.copy(),
-                                         ext_hdr=frame.ext_hdr.copy(),
-                                         err=total_intensity_err,
-                                         err_hdr=frame.err_hdr.copy(),
-                                         dq=total_intensity_dq,
-                                         dq_hdr=frame.dq_hdr.copy())
-        total_intensity_img.filename = frame.pri_hdr['FILENAME']
-        total_intensity_frames.append(total_intensity_img)
-    total_intensity_dataset = data.Dataset(total_intensity_frames)
 
-    for frame in total_intensity_dataset:
-        frame.ext_hdr['NAXIS'] = 2
-    if 'NAXIS3' in frame.ext_hdr:   
-        del frame.ext_hdr['NAXIS3']
+    if not skip_psf_subtraction:
+        # construct total intensity from all science and reference frames for PSF subtraction
+        total_intensity_frames = []
+        for frame in dataset:
+            # sum orthogonal polarization axis to obtain total intensity
+            total_intensity_data = frame.data[0] + frame.data[1]
+            # error propagation
+            total_intensity_err = np.sqrt(frame.err[:,0,:,:]**2 + frame.err[:,1,:,:]**2)
+            # dq propagation with bitwise or
+            total_intensity_dq = frame.dq[0] | frame.dq[1]
+            # construct image
+            total_intensity_img = data.Image(total_intensity_data,
+                                             pri_hdr=frame.pri_hdr.copy(),
+                                             ext_hdr=frame.ext_hdr.copy(),
+                                             err=total_intensity_err,
+                                             err_hdr=frame.err_hdr.copy(),
+                                             dq=total_intensity_dq,
+                                             dq_hdr=frame.dq_hdr.copy())
+            total_intensity_img.filename = frame.pri_hdr['FILENAME']
+            total_intensity_frames.append(total_intensity_img)
+        total_intensity_dataset = data.Dataset(total_intensity_frames)
 
-    # ensure only one KL basis is used for PSF subtraction, so that only one image is returned
-    if 'numbasis' in klip_kwargs:
-        if isinstance(klip_kwargs['numbasis'], list) and len(klip_kwargs['numbasis']) > 1:
-            # raise error if multiple KL basis is passed in
-            raise ValueError('Only one KL basis should be used for PSF subtraction')
-    else:
-        klip_kwargs['numbasis'] = 1
+        for frame in total_intensity_dataset:
+            frame.ext_hdr['NAXIS'] = 2
+        if 'NAXIS3' in frame.ext_hdr:
+            del frame.ext_hdr['NAXIS3']
 
-    # perform PSF subtraction on total intensity using PSFREF to identify reference frames
-    with warnings.catch_warnings():
-        # suppress astropy warnings
-        warnings.filterwarnings('ignore', category=VerifyWarning)
-        warnings.filterwarnings('ignore', category=FITSFixedWarning)
-        warnings.filterwarnings('ignore', category=RuntimeWarning)
-        psf_subtracted_dataset = do_psf_subtraction(total_intensity_dataset,
-                                                    ct_calibration=ct_calibration,
-                                                    measure_klip_thrupt=measure_klip_thrupt,
-                                                    measure_1d_core_thrupt=measure_1d_core_thrupt,
-                                                    cand_locs=cand_locs,
-                                                    kt_seps=kt_seps,
-                                                    kt_pas=kt_pas,
-                                                    kt_snr=kt_snr,
-                                                    num_processes=num_processes,
-                                                    **klip_kwargs)
-    psf_subtracted_intensity = psf_subtracted_dataset.frames[0]
+        # ensure only one KL basis is used for PSF subtraction, so that only one image is returned
+        if 'numbasis' in klip_kwargs:
+            if isinstance(klip_kwargs['numbasis'], list) and len(klip_kwargs['numbasis']) > 1:
+                # raise error if multiple KL basis is passed in
+                raise ValueError('Only one KL basis should be used for PSF subtraction')
+        else:
+            klip_kwargs['numbasis'] = 1
+
+        # perform PSF subtraction on total intensity using PSFREF to identify reference frames
+        with warnings.catch_warnings():
+            # suppress astropy warnings
+            warnings.filterwarnings('ignore', category=VerifyWarning)
+            warnings.filterwarnings('ignore', category=FITSFixedWarning)
+            warnings.filterwarnings('ignore', category=RuntimeWarning)
+            psf_subtracted_dataset = do_psf_subtraction(total_intensity_dataset,
+                                                        ct_calibration=ct_calibration,
+                                                        measure_klip_thrupt=measure_klip_thrupt,
+                                                        measure_1d_core_thrupt=measure_1d_core_thrupt,
+                                                        cand_locs=cand_locs,
+                                                        kt_seps=kt_seps,
+                                                        kt_pas=kt_pas,
+                                                        kt_snr=kt_snr,
+                                                        num_processes=num_processes,
+                                                        **klip_kwargs)
+        psf_subtracted_intensity = psf_subtracted_dataset.frames[0]
     # Only science frames constrain the target's polarization.
     science_frames = [frame for frame in dataset if not frame.pri_hdr.get('PSFREF', False)]
     with warnings.catch_warnings():
@@ -2125,8 +2130,7 @@ def combine_polarization_states(input_dataset,
 
     # construct polarimetric measurement matrix and output intensity vector
     dataset_size = len(derotated_dataset)
-    image_size_y = psf_subtracted_intensity.data.shape[1]
-    image_size_x = psf_subtracted_intensity.data.shape[2]
+    image_size_y, image_size_x = derotated_dataset.frames[0].data.shape[-2:]
     measurement_matrix = np.zeros(shape=(2 * dataset_size, 4))
     output_intensities = np.zeros(shape = (2 * dataset_size, image_size_y, image_size_x))
     # err propagation
@@ -2172,26 +2176,38 @@ def combine_polarization_states(input_dataset,
     # the output intensity vector at each point (y,x) for all points in space in order to recover the Stokes datacube of size (4, y, x)
     stokes_datacube = np.einsum('ij,jyx->iyx', measurement_matrix_inv, output_intensities)
 
-    # replace I component of the Stokes datacube with the PSF subtracted intensity
-    stokes_datacube[0] = psf_subtracted_intensity.data[0]
-
     # construct final error terms for output Stokes datacube
     stokes_cov = np.einsum('ij,jkyx,kl->ilyx', measurement_matrix_inv, output_intensities_cov, measurement_matrix_inv.T)
     output_err = np.zeros(shape=(1,4,image_size_y,image_size_x))
-    output_err[0,0] = psf_subtracted_intensity.err[0]
+    output_err[0,0] = np.sqrt(stokes_cov[0, 0])
     output_err[0,1] = np.sqrt(stokes_cov[1, 1])
     output_err[0,2] = np.sqrt(stokes_cov[2, 2])
     output_err[0,3] = np.sqrt(stokes_cov[3, 3])
 
+    if not skip_psf_subtraction:
+        # Replace Stokes I and its uncertainty with the PSF-subtracted intensity.
+        stokes_datacube[0] = psf_subtracted_intensity.data[0]
+        output_err[0,0] = psf_subtracted_intensity.err[0]
+
     #TODO: propagate DQ extension through matrix inversion, add DQ extension and header to output frame
 
-    # Delete additional headers from stokes data cube (after combined headers have been done in 
-    # do_psf_subtraction)
+    # Merge headers from the PSF-subtracted intensity or the derotated science frames.
+    header_dataset = derotated_dataset if skip_psf_subtraction else psf_subtracted_dataset
+    invalid_keywords = ['DPAM_H', 'DPAM_V', 'DPAMNAME', 'DPAMSP_H', 'DPAMSP_V']
+    first_frame_keywords = None
+    if skip_psf_subtraction:
+        first_frame_keywords = check.first_frame_keywords_default + [
+            'CD1_1', 'CD1_2', 'CD2_1', 'CD2_2', 'CRPIX1', 'CRPIX2', 'NORTHANG',
+        ]
+        invalid_keywords += [
+            'PA_V3', 'PA_APER', 'SVB_1', 'SVB_2', 'SVB_3',
+            'ROLL', 'PITCH', 'YAW', 'WBJ_1', 'WBJ_2', 'WBJ_3',
+            'DATETIME', 'FTIMEUTC', 'DATATYPE',
+        ]
     pri_hdr, ext_hdr, err_hdr, dq_hdr = check.merge_headers(
-        psf_subtracted_dataset,
-        invalid_keywords=[
-            'DPAM_H', 'DPAM_V', 'DPAMNAME', 'DPAMSP_H', 'DPAMSP_V',
-        ],
+        header_dataset,
+        first_frame_keywords=first_frame_keywords,
+        invalid_keywords=invalid_keywords,
     )
     ext_hdr['CTYPE3'] = 'STOKES'
 
@@ -2208,13 +2224,16 @@ def combine_polarization_states(input_dataset,
 
     updated_dataset = data.Dataset([output_frame])
 
-    #Append the KL_THRU HDU if it exists in the psf_subtracted_dataset
-    if 'KL_THRU' in psf_subtracted_dataset.frames[0].hdu_list:
-        updated_dataset.frames[0].hdu_list.append(psf_subtracted_dataset.frames[0].hdu_list['KL_THRU'])
-    if 'CT_THRU' in psf_subtracted_dataset.frames[0].hdu_list:
-        updated_dataset.frames[0].hdu_list.append(psf_subtracted_dataset.frames[0].hdu_list['CT_THRU'])
-
-    history_msg = f"Combined polarization states, performed PSF subtraction, and rotated data north-up. Final output size: {output_frame.data.shape}"
+    if skip_psf_subtraction:
+        output_frame._record_parent_filenames(derotated_dataset)
+        history_msg = f"Combined polarization states and rotated data north-up without PSF subtraction. Final output size: {output_frame.data.shape}"
+    else:
+        # Append throughput HDUs from the PSF-subtracted dataset if present.
+        if 'KL_THRU' in psf_subtracted_intensity.hdu_list:
+            output_frame.hdu_list.append(psf_subtracted_intensity.hdu_list['KL_THRU'])
+        if 'CT_THRU' in psf_subtracted_intensity.hdu_list:
+            output_frame.hdu_list.append(psf_subtracted_intensity.hdu_list['CT_THRU'])
+        history_msg = f"Combined polarization states, performed PSF subtraction, and rotated data north-up. Final output size: {output_frame.data.shape}"
     updated_dataset.update_after_processing_step(history_msg)
     return updated_dataset
 

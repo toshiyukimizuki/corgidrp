@@ -86,8 +86,8 @@ def combine_images(data_subset, err_subset, dq_subset, collapse, num_frames_scal
 def combine_subexposures(input_dataset, num_frames_per_group=None, collapse="mean", num_frames_scaling=True,
                          combine_other_hdus=False):
     """
-    Combines a sequence of exposures assuming a constant nubmer of frames per group. 
-    The length of the dataset must be divisible by the number of frames per group.
+    Combines a sequence of exposures in consecutive groups of approximately equal size.
+    All input frames are used, including when the requested group size does not divide the dataset length.
     
     The combination is done with either the mean or median, but the collapsed image can be scaled 
     in order to ~conserve the total number of photons in the input dataset (this essentially turns a
@@ -95,33 +95,48 @@ def combine_subexposures(input_dataset, num_frames_per_group=None, collapse="mea
     
     Args:
         input_dataset (corgidrp.data.Dataset): input data. 
-        num_frames_per_group (int): number of subexposures per group. If None, combines all images together
-        collapse (str): "mean" or "median". (default: mean) 
+        num_frames_per_group (int): requested number of subexposures per group. If None, combines all images together.
+            Group sizes are balanced to differ by at most one frame.
+        collapse (str): "mean" or "median". Median groups contain at least three frames.
+            If the input dataset has fewer than three frames, mean combination is used instead. (default: mean)
         num_frames_scaling (bool): Multiply by number of frames in sequence in order to ~conserve photons (default: True)
         combine_other_hdus (bool): Whether to combine other HDUs in the same way as the main data, err, DQ.
                                    Otherwise, uses the HDUs from the first frame in a subset (default: False)
 
     Returns:
-        corgidrp.data.Dataset: dataset after combination of every "num_frames_per_group" frames together
+        corgidrp.data.Dataset: dataset of combined frames from approximately equal-sized groups
     """
+    total_frames = len(input_dataset)
     if num_frames_per_group is None:
-        num_frames_per_group = len(input_dataset)
+        num_frames_per_group = total_frames
 
-    if len(input_dataset) % num_frames_per_group != 0:
-        raise ValueError("Input dataset of length {0} cannot be grouped in sets of {1}".format(len(input_dataset), num_frames_per_group))
+    if num_frames_per_group <= 0:
+        raise ValueError("num_frames_per_group must be a positive integer or None")
     
     if collapse.lower() not in ["mean", "median"]:
         raise ValueError("combine_subexposures can only collapse with mean or median")
 
-    num_groups = len(input_dataset) // num_frames_per_group
+    if collapse.lower() == "median" and total_frames < 3:
+        collapse = "mean"
+
+    # Distribute frames evenly across the requested number of groups, subject to the minimum group size.
+    min_frames_per_group = 3 if collapse.lower() == "median" else 1
+    num_groups = -(-total_frames // num_frames_per_group)
+    num_groups = min(num_groups, total_frames // min_frames_per_group)
+    base_group_size, remainder = divmod(total_frames, num_groups)
+
     new_dataset = []
+    start_idx = 0
     for i in range(num_groups):
-        data_subset = np.copy(input_dataset.all_data[num_frames_per_group*i:num_frames_per_group*(i+1)])
-        err_subset = np.copy(input_dataset.all_err[num_frames_per_group*i:num_frames_per_group*(i+1)])
-        dq_subset = np.copy(input_dataset.all_dq[num_frames_per_group*i:num_frames_per_group*(i+1)])
+        group_size = base_group_size + 1 if i < remainder else base_group_size
+        end_idx = start_idx + group_size
+        data_subset = np.copy(input_dataset.all_data[start_idx:end_idx])
+        err_subset = np.copy(input_dataset.all_err[start_idx:end_idx])
+        dq_subset = np.copy(input_dataset.all_dq[start_idx:end_idx])
+        group_dataset = input_dataset[start_idx:end_idx]
 
         if combine_other_hdus:
-            other_hdus = [input_dataset[j].hdu_list for j in range(num_frames_per_group*i, num_frames_per_group*(i+1))]
+            other_hdus = [frame.hdu_list for frame in group_dataset]
         else:
             other_hdus = None
 
@@ -130,44 +145,37 @@ def combine_subexposures(input_dataset, num_frames_per_group=None, collapse="mea
 
 
         # grab the headers from the first frame in this sub sequence
-        pri_hdr = input_dataset[num_frames_per_group*i].pri_hdr.copy()
-        ext_hdr = input_dataset[num_frames_per_group*i].ext_hdr.copy()
-        ext_hdr["NUM_FR"] = num_frames_per_group
-        err_hdr = input_dataset[num_frames_per_group*i].err_hdr.copy()
-        dq_hdr = input_dataset[num_frames_per_group*i].dq_hdr.copy()
-        hdulist = input_dataset[num_frames_per_group*i].hdu_list.copy()
+        pri_hdr = group_dataset[0].pri_hdr.copy()
+        ext_hdr = group_dataset[0].ext_hdr.copy()
+        err_hdr = group_dataset[0].err_hdr.copy()
+        dq_hdr = group_dataset[0].dq_hdr.copy()
+        hdulist = group_dataset[0].hdu_list.copy()
         # update other hdus if needed
         if combine_other_hdus:
             for j, hdu in enumerate(hdulist):
                 hdu.data = combined_hdus[j]
-                hdu.header["NUM_FR"] = num_frames_per_group
-                hdu.header['HISTORY'] = "Combined {0} frames by {1}".format(num_frames_per_group, collapse)
+                hdu.header["NUM_FR"] = group_size
+                hdu.header['HISTORY'] = "Combined {0} frames by {1}".format(group_size, collapse)
         new_image = data.Image(data_collapse, pri_hdr=pri_hdr, ext_hdr=ext_hdr, err=err_collapse, dq=dq_collapse, err_hdr=err_hdr, 
                                 dq_hdr=dq_hdr, input_hdulist=hdulist)
                                 
         # always take the last filename in the group for the combined frame
-        last_idx_in_group = num_frames_per_group*(i+1) - 1
-        new_image.filename = input_dataset[last_idx_in_group].filename   
+        new_image.filename = group_dataset[-1].filename
 
-        new_image._record_parent_filenames(input_dataset[num_frames_per_group*i:num_frames_per_group*(i+1)])   
-        new_dataset.append(new_image)
-
-    new_dataset = data.Dataset(new_dataset)
-    drpnfile = new_dataset[0].ext_hdr['DRPNFILE']
-    # Here we change header keywords only for the combined non-coronagraphic imaging datasets
-    if (input_dataset[0].ext_hdr['DPAMNAME'] == 'IMAGING' and input_dataset[0].ext_hdr['LSAMNAME'] == 'OPEN') and input_dataset[0].ext_hdr['DATALVL'] == 'L3':
-        # average/delete header keywords as L4 involves combination of multiple frames
-        pri_hdr_comb, ext_hdr_comb, _, _ = corgidrp.check.merge_headers(input_dataset, 
-        last_frame_keywords=['VISITID', 'MJDEND', 'SCTEND'],
-        first_frame_keywords=['MJDSRT','SCTSRT','CD1_1', 'CD1_2', 'CD2_1', 'CD2_2', 'CRPIX1', 'CRPIX2','NORTHANG'],
-        deleted_keywords=['CDELT1','CDELT2','FILE0'] + corgidrp.check.deleted_keywords_default, #we re-add FILE0 below
-        invalid_keywords=[
+        # Merge header keywords within each group for non-coronagraphic imaging at L3.
+        if ext_hdr['DPAMNAME'] == 'IMAGING' and ext_hdr['LSAMNAME'] == 'OPEN' and ext_hdr['DATALVL'] == 'L3':
+            pri_hdr_comb, ext_hdr_comb, _, _ = corgidrp.check.merge_headers(
+                group_dataset,
+                last_frame_keywords=['VISITID', 'MJDEND', 'SCTEND'],
+                first_frame_keywords=['MJDSRT','SCTSRT','CD1_1', 'CD1_2', 'CD2_1', 'CD2_2', 'CRPIX1', 'CRPIX2','NORTHANG'],
+                deleted_keywords=['CDELT1','CDELT2','FILE0'] + corgidrp.check.deleted_keywords_default, #we re-add FILE0 below
+                invalid_keywords=[
                         #Primary header keywords
                         'FILETIME', 'PA_V3', 'PA_APER','SVB_1', 'SVB_2', 'SVB_3', 
                         'ROLL', 'PITCH', 'YAW', 'WBJ_1', 'WBJ_2', 'WBJ_3',
                         #Extension header keywords
                         'DATETIME', 'FTIMEUTC','DATATYPE'],
-        averaged_keywords=['EXCAMT','NOVEREXP','PROXET',
+                averaged_keywords=['EXCAMT','NOVEREXP','PROXET',
                         'FCMPOS','FSMSG1', 'FSMSG2', 'FSMSG3', 'FSMX', 'FSMY',
                         'SB_FP_DX', 'SB_FP_DY', 'SB_FS_DX', 'SB_FS_DY',
                         'Z2AVG', 'Z3AVG', 'Z4AVG', 'Z5AVG', 'Z6AVG', 'Z7AVG', 'Z8AVG', 'Z9AVG',
@@ -175,15 +183,18 @@ def combine_subexposures(input_dataset, num_frames_per_group=None, collapse="mea
                         'Z2RES', 'Z3RES', 'Z4RES', 'Z5RES', 'Z6RES', 'Z7RES', 'Z8RES', 'Z9RES',
                         'Z10RES', 'Z11RES',
                         'Z2VAR', 'Z3VAR'])
-        # incorporate modified headers in L4 dataset
-        for img in new_dataset:
-            img.pri_hdr = pri_hdr_comb
-            img.ext_hdr = ext_hdr_comb
-            img.ext_hdr['NUM_FR'] = num_frames_per_group
-            img.ext_hdr['DRPNFILE'] = drpnfile 
-            img._record_parent_filenames(input_dataset)
+            new_image.pri_hdr = pri_hdr_comb
+            new_image.ext_hdr = ext_hdr_comb
 
-    new_dataset.update_after_processing_step("Combine_subexposures: combined every {0} frames by {1}".format(num_frames_per_group, collapse))
+        new_image.ext_hdr['NUM_FR'] = group_size
+        new_image._record_parent_filenames(group_dataset)
+        new_dataset.append(new_image)
+        start_idx = end_idx
+
+    new_dataset = data.Dataset(new_dataset)
+    new_dataset.update_after_processing_step(
+        f"Combine_subexposures: combined {total_frames} frames in {num_groups} group(s) by {collapse}"
+    )
 
     return new_dataset
 
@@ -211,8 +222,9 @@ def combine_frames_per_visit(input_dataset, collapse="mean", num_frames_per_grou
 
     Args:
         input_dataset (corgidrp.data.Dataset): a dataset of Images (L3-level)
-        collapse (str): "mean" or "median". (default: mean)
-        num_frames_per_group (int or None): number of consecutive frames to combine
+        collapse (str): "mean" or "median". Median groups contain at least three frames.
+                        Mean is used for subsets with fewer than three frames. (default: mean)
+        num_frames_per_group (int or None): requested number of consecutive frames to combine
                                             within each VISITID/DPAMNAME split subset.
                                             If None, combine all frames in each subset
                                             into one output frame. If the requested
@@ -220,8 +232,8 @@ def combine_frames_per_visit(input_dataset, collapse="mean", num_frames_per_grou
                                             frames in a split subset, it is overridden
                                             with the smallest group size that keeps the
                                             per-subset output count at or below
-                                            ``max_combined``; trailing remainder frames
-                                            are left out.
+                                            ``max_combined``. Frames are evenly distributed
+                                            across the resulting groups.
                                             (default: None)
         num_frames_scaling (bool): Multiply by number of frames in sequence in order to ~conserve photons (default: False)
         combine_other_hdus (bool): Whether to combine other HDUs in the same way as the main data, err, DQ.
@@ -246,11 +258,11 @@ def combine_frames_per_visit(input_dataset, collapse="mean", num_frames_per_grou
         subset, so ``len(output_dataset)`` equals the number of unique VISITID
         groups or unique ``(VISITID, DPAMNAME)`` groups when ``DPAMNAME`` is
         present for all frames. If ``num_frames_per_group`` is set, each split
-        subset is further combined in sequential groups of
-        ``num_frames_per_group``. If a requested grouping would create more than
+        subset is further combined in approximately equal-sized sequential groups.
+        If a requested grouping would create more than
         ``max_combined`` output frames in a split subset, the grouping is
-        increased so that the output count stays at or below ``max_combined``
-        and trailing remainder frames are left out. Each output frame keeps the
+        increased so that the output count stays at or below ``max_combined``.
+        All frames are used. Each output frame keeps the
         same internal data cube shape as an input frame; only the dataset/frame
         axis is collapsed.
     """
@@ -299,12 +311,12 @@ def combine_frames_per_visit(input_dataset, collapse="mean", num_frames_per_grou
 
     if num_frames_per_group is None:
         history_msg = (
-            f"Combined frames by applying {collapse} within each {split_description} subset, "
+            f"Combined frames with requested collapse {collapse} within each {split_description} subset, "
             f"result is a dataset with {len(combined_dataset)} frame(s)"
         )
     else:
         history_msg = (
-            f"Combined frames by applying {collapse} in sequential groups of {num_frames_per_group} "
+            f"Combined frames with requested collapse {collapse} in balanced groups targeting {num_frames_per_group} frames "
             f"within each {split_description} subset, result is a dataset with "
             f"{len(combined_dataset)} frame(s)"
         )

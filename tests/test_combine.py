@@ -201,46 +201,52 @@ def test_median_combine_subexposures_with_bad():
     image3.filename = "3.fits"
     image4 = image1.copy()
     image4.filename = "4.fits"
+    image5 = image1.copy()
+    image5.filename = "5.fits"
+    image6 = image1.copy()
+    image6.filename = "6.fits"
 
     # (0,0) has one bad frame
     image1.dq[0][0] = 1
-    # (0,1) has both pixels bad
+    # (0,1) has all three pixels bad in the first group
     image1.dq[0][1] = 1
     image2.dq[0][1] = 1
+    image3.dq[0][1] = 1
 
-    dataset = data.Dataset([image1, image2, image3, image4])
+    dataset = data.Dataset([image1, image2, image3, image4, image5, image6])
 
     combined_dataset = combine.combine_subexposures(dataset, 2, collapse="median")
 
     assert(len(combined_dataset) == 2)
+    assert all(frame.ext_hdr["NUM_FR"] == 3 for frame in combined_dataset)
     # the pixel with one bad pixel should have same value but higher error. In both cases the error should be inflated by np.sqrt(np.pi/2) compared to mean error.
-    assert combined_dataset[0].data[0][0] == 2
-    assert combined_dataset[0].err[0][0][0] == pytest.approx(2 * np.sqrt(np.pi/2))
-    assert combined_dataset[0].dq[0][0] == 0 # 0 because one of the two frames had a good value
+    assert combined_dataset[0].data[0][0] == 3
+    assert combined_dataset[0].err[0][0][0] == pytest.approx(3 * np.sqrt(np.pi/2) / np.sqrt(2))
+    assert combined_dataset[0].dq[0][0] == 0
     # compare against a pixel without any bad pixels
-    assert combined_dataset[1].data[0][0] == 2
-    assert combined_dataset[1].err[0][0][0] == pytest.approx(np.sqrt(2) * np.sqrt(np.pi/2))
+    assert combined_dataset[1].data[0][0] == 3
+    assert combined_dataset[1].err[0][0][0] == pytest.approx(np.sqrt(3) * np.sqrt(np.pi/2))
     assert combined_dataset[1].dq[0][0] == 0
 
-    # the pixel with two bad pixels should be nan
+    # the pixel with no valid samples should be nan
     assert np.isnan(combined_dataset[0].data[0][1])
     assert np.isnan(combined_dataset[0].err[0][0][1])
     assert combined_dataset[0].dq[0][1] == 1
 
-    # combine again
+    # combine again using mean because only two frames remain
     combined_dataset_2 = combine.combine_subexposures(combined_dataset, 2, collapse="median")
      
     assert(len(combined_dataset_2) == 1)
-    assert(np.all(combined_dataset_2[0].data == 4))
+    assert(np.all(combined_dataset_2[0].data == 6))
 
     # error for pixel with no bad pixels in original data (i.e. most pixels in data)
-    assert combined_dataset_2[0].err[0][5][0] == pytest.approx(np.pi)
+    assert combined_dataset_2[0].err[0][5][0] == pytest.approx(np.sqrt(3 * np.pi))
 
     # error for pixel with one bad pixel in original data (i.e. no nans after first combination)
-    assert combined_dataset_2[0].err[0][0][0] == pytest.approx(0.5 * np.pi * np.sqrt(6))
+    assert combined_dataset_2[0].err[0][0][0] == pytest.approx(np.sqrt(15 * np.pi / 4))
 
-    # error for pixel with two bad pixels in original data (i.e. 1 nan after first combination)
-    assert combined_dataset_2[0].err[0][0][1] == pytest.approx(np.pi * np.sqrt(2))
+    # error for pixel with no valid samples in the first group
+    assert combined_dataset_2[0].err[0][0][1] == pytest.approx(np.sqrt(6 * np.pi))
 
     assert(np.all(combined_dataset_2[0].dq == 0))
 
@@ -297,24 +303,41 @@ def test_combine_different_values():
     assert combined_dataset[0].dq[0][0] == 0
     assert combined_dataset[0].dq[0][1] == 1
 
-def test_not_divisible():
+@pytest.mark.parametrize("num_frames, num_frames_per_group, collapse, expected_sizes, expected_collapse", [
+    (17, 5, "mean", [5, 4, 4, 4], "mean"),
+    (17, 5, "median", [5, 4, 4, 4], "median"),
+    (7, 3, "median", [4, 3], "median"),
+    (2, 3, "median", [2], "mean"),
+    (1, 3, "median", [1], "mean"),
+])
+def test_balanced_groups(num_frames, num_frames_per_group, collapse, expected_sizes, expected_collapse):
     """
-    Tests that function correctly fails when the length of the dataset is not divisible by num_frames_per_group.
+    Test balanced grouping, the minimum median group size, and mean fallback.
     """
 
-    image1 = data.Image(img1, err=err1, dq=dq, pri_hdr = prhd, ext_hdr = exthd)
-    image1.filename = "1.fits"
-    image2 = image1.copy()
-    image2.filename = "2.fits"
-    image3 = image1.copy()
-    image3.filename = "3.fits"
-    image4 = image1.copy()
-    image4.filename = "4.fits"
+    values = np.arange(1, num_frames + 1)**2
+    frames = []
+    for i, value in enumerate(values):
+        frame = data.Image(img1 * value, err=err1, dq=dq, pri_hdr=prhd, ext_hdr=exthd)
+        frame.filename = f"{i + 1}.fits"
+        frames.append(frame)
 
-    dataset = data.Dataset([image1, image2, image3, image4])
+    combined_dataset = combine.combine_subexposures(data.Dataset(frames), num_frames_per_group, collapse=collapse)
 
-    with pytest.raises(ValueError):
-        combined_dataset = combine.combine_subexposures(dataset, 3) # Should fail as 4 % 3 != 0
+    assert [frame.ext_hdr['NUM_FR'] for frame in combined_dataset] == expected_sizes
+    start_idx = 0
+    for frame, group_size in zip(combined_dataset, expected_sizes):
+        end_idx = start_idx + group_size
+        group_values = values[start_idx:end_idx]
+        expected_value = np.median(group_values) if expected_collapse == "median" else np.mean(group_values)
+        expected_err = np.sqrt(group_size)
+        if expected_collapse == "median":
+            expected_err *= np.sqrt(np.pi/2)
+        assert np.all(frame.data == pytest.approx(expected_value * group_size))
+        assert np.all(frame.err == pytest.approx(expected_err))
+        assert frame.ext_hdr['DRPNFILE'] == group_size
+        assert frame.filename == f"{end_idx}.fits"
+        start_idx = end_idx
 
 def test_invalid_collapse():
     """
